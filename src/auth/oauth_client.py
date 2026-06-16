@@ -1,350 +1,385 @@
 """
-src/auth/oauth_client.py
+Generic OAuth2 client handler supporting Google and Facebook providers.
 
-Generic OAuth2 client handler supporting Google and Facebook.
-
-Architecture:
-  - OAuthProvider (abstract base): defines the contract every provider must satisfy.
-  - GoogleOAuthProvider / FacebookOAuthProvider: concrete implementations.
-  - OAuthClientFactory: returns the correct provider by name, making it trivial
-    to register additional providers in the future.
-  - OAuthUserProfile: a plain dataclass that normalises provider-specific profile
-    payloads into (uid, email, name).
-
-Security notes (per constitution.md):
-  - Client secrets are read exclusively from environment variables; they are
-    never hard-coded or logged.
-  - Access tokens and raw provider responses are never written to any logger.
-  - Only the minimum required OAuth scopes are requested.
+Design principles (per constitution.md and spec.md):
+- No secrets or credentials are hardcoded; all are read from environment variables.
+- Clean separation of provider-specific details from shared flow logic.
+- Extensible: add a new provider by subclassing OAuthProvider and registering it.
+- Minimum required scopes are requested from each provider.
+- No sensitive data is logged or exposed in exceptions.
 """
 
 from __future__ import annotations
 
-import logging
 import os
+import secrets
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any
 from urllib.parse import urlencode
 
-import requests
+import requests  # type: ignore
 
-logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Data model
+# Data containers
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class OAuthUserProfile:
-    """Normalised user profile returned by every provider."""
+@dataclass
+class OAuthConfig:
+    """Runtime configuration for a single OAuth2 provider.
 
-    uid: str
-    email: str
-    name: str
+    All values are sourced from environment variables at instantiation time;
+    nothing is hardcoded.
+    """
+
+    client_id: str
+    client_secret: str
+    redirect_uri: str
+    authorization_url: str
+    token_url: str
+    userinfo_url: str
+    scopes: list[str]
+
+
+@dataclass
+class UserProfile:
+    """Normalised user profile returned after a successful OAuth2 flow."""
+
     provider: str
+    provider_user_id: str
+    email: str | None
+    name: str | None
+    # Raw payload kept for callers that need provider-specific fields.
+    raw: dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
-# Abstract base
+# Abstract base provider
 # ---------------------------------------------------------------------------
 
 
 class OAuthProvider(ABC):
+    """Abstract base class for an OAuth2 provider.
+
+    Subclass this to add support for a new provider.  The only requirements
+    are:
+      - ``name``  – unique slug used as a registry key.
+      - ``build_config()`` – return an ``OAuthConfig`` populated from env vars.
+      - ``parse_profile()`` – map the raw userinfo payload to ``UserProfile``.
     """
-    Contract that every OAuth2 provider implementation must satisfy.
 
-    Subclasses must implement:
-      - authorization_url()  – build the URL that starts the OAuth flow.
-      - exchange_code()      – exchange an authorisation code for an access token.
-      - get_user_profile()   – fetch minimal user data using an access token.
-    """
-
-    # Subclasses declare their provider name here (used for logging context only).
-    PROVIDER_NAME: str = "unknown"
+    #: Unique provider slug, e.g. "google" or "facebook".
+    name: str
 
     @abstractmethod
-    def authorization_url(self, redirect_uri: str, state: Optional[str] = None) -> str:
-        """
-        Return the provider's authorisation endpoint URL with all required
-        query parameters so the user can be redirected to begin the OAuth flow.
-
-        Args:
-            redirect_uri: The callback URL registered with the provider.
-            state:        An opaque CSRF-protection token (recommended).
-
-        Returns:
-            Fully-qualified URL string.
-        """
+    def build_config(self) -> OAuthConfig:
+        """Return provider configuration sourced from environment variables."""
 
     @abstractmethod
-    def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
-        """
-        Exchange an authorisation code for provider tokens.
-
-        Args:
-            code:         The authorisation code received in the callback.
-            redirect_uri: Must match the URI used in authorization_url().
-
-        Returns:
-            Raw token response dict (contains at minimum ``access_token``).
-            NOTE: callers must treat this dict as sensitive; do not log it.
-        """
-
-    @abstractmethod
-    def get_user_profile(self, access_token: str) -> OAuthUserProfile:
-        """
-        Fetch the authenticated user's minimal profile from the provider.
-
-        Args:
-            access_token: A valid access token obtained via exchange_code().
-
-        Returns:
-            OAuthUserProfile with uid, email, name, and provider fields.
-        """
-
-    # ------------------------------------------------------------------
-    # Shared helpers
-    # ------------------------------------------------------------------
-
-    def _post_json(self, url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """POST *payload* as form-encoded data and return the JSON response."""
-        # Payload may contain the client_secret – never log it.
-        response = requests.post(url, data=payload, timeout=10)
-        response.raise_for_status()
-        return response.json()
-
-    def _get_json(self, url: str, params: Dict[str, Any]) -> Dict[str, Any]:
-        """GET *url* with *params* and return the JSON response."""
-        response = requests.get(url, params=params, timeout=10)
-        response.raise_for_status()
-        return response.json()
+    def parse_profile(self, raw: dict[str, Any]) -> UserProfile:
+        """Map a raw userinfo API response to a normalised ``UserProfile``."""
 
 
 # ---------------------------------------------------------------------------
-# Google
+# Google provider
 # ---------------------------------------------------------------------------
 
 
 class GoogleOAuthProvider(OAuthProvider):
-    """
-    OAuth2 provider implementation for Google.
+    """OAuth2 provider implementation for Google.
 
     Required environment variables:
-      GOOGLE_CLIENT_ID     – OAuth2 client ID from Google Cloud Console.
-      GOOGLE_CLIENT_SECRET – OAuth2 client secret (never logged).
-
-    Scopes requested: openid, email, profile (minimum required).
+        GOOGLE_CLIENT_ID
+        GOOGLE_CLIENT_SECRET
+        GOOGLE_REDIRECT_URI
     """
 
-    PROVIDER_NAME = "google"
+    name = "google"
 
-    _AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
-    _TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
-    _USERINFO_ENDPOINT = "https://openidconnect.googleapis.com/v1/userinfo"
+    def build_config(self) -> OAuthConfig:
+        client_id = os.environ.get("GOOGLE_CLIENT_ID")
+        client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
+        redirect_uri = os.environ.get("GOOGLE_REDIRECT_URI")
 
-    def __init__(self) -> None:
-        self._client_id = os.environ["GOOGLE_CLIENT_ID"]
-        # Secret is stored in a private attribute and never referenced in logs.
-        self.__client_secret = os.environ["GOOGLE_CLIENT_SECRET"]
+        if not client_id or not client_secret or not redirect_uri:
+            raise EnvironmentError(
+                "Google OAuth2 requires GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, "
+                "and GOOGLE_REDIRECT_URI to be set as environment variables."
+            )
 
-    # ------------------------------------------------------------------
-
-    def authorization_url(self, redirect_uri: str, state: Optional[str] = None) -> str:
-        params: Dict[str, str] = {
-            "client_id": self._client_id,
-            "redirect_uri": redirect_uri,
-            "response_type": "code",
-            "scope": "openid email profile",
-            "access_type": "online",
-        }
-        if state:
-            params["state"] = state
-        url = f"{self._AUTH_ENDPOINT}?{urlencode(params)}"
-        logger.debug("Google: generated authorization URL (client_id=%s)", self._client_id)
-        return url
-
-    def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
-        payload = {
-            "code": code,
-            "client_id": self._client_id,
-            "client_secret": self.__client_secret,  # never logged
-            "redirect_uri": redirect_uri,
-            "grant_type": "authorization_code",
-        }
-        # Do NOT log payload – it contains the client secret.
-        logger.debug("Google: exchanging authorisation code for tokens")
-        token_data = self._post_json(self._TOKEN_ENDPOINT, payload)
-        logger.debug("Google: token exchange successful")
-        return token_data
-
-    def get_user_profile(self, access_token: str) -> OAuthUserProfile:
-        # access_token is sensitive – never log its value.
-        logger.debug("Google: fetching user profile")
-        data = self._get_json(
-            self._USERINFO_ENDPOINT,
-            params={"access_token": access_token},
+        return OAuthConfig(
+            client_id=client_id,
+            client_secret=client_secret,
+            redirect_uri=redirect_uri,
+            authorization_url="https://accounts.google.com/o/oauth2/v2/auth",
+            token_url="https://oauth2.googleapis.com/token",
+            userinfo_url="https://openidconnect.googleapis.com/v1/userinfo",
+            # Minimum scopes: openid + email + profile (name/picture).
+            scopes=["openid", "email", "profile"],
         )
-        profile = OAuthUserProfile(
-            uid=str(data["sub"]),
-            email=data.get("email", ""),
-            name=data.get("name", ""),
-            provider=self.PROVIDER_NAME,
+
+    def parse_profile(self, raw: dict[str, Any]) -> UserProfile:
+        return UserProfile(
+            provider=self.name,
+            provider_user_id=str(raw.get("sub", "")),
+            email=raw.get("email"),
+            name=raw.get("name"),
+            raw=raw,
         )
-        logger.debug(
-            "Google: profile fetched (uid=%s, email_domain=%s)",
-            profile.uid,
-            profile.email.split("@")[-1] if "@" in profile.email else "unknown",
-        )
-        return profile
 
 
 # ---------------------------------------------------------------------------
-# Facebook
+# Facebook provider
 # ---------------------------------------------------------------------------
 
 
 class FacebookOAuthProvider(OAuthProvider):
-    """
-    OAuth2 provider implementation for Facebook (Meta).
+    """OAuth2 provider implementation for Facebook.
 
     Required environment variables:
-      FACEBOOK_CLIENT_ID     – App ID from Meta for Developers.
-      FACEBOOK_CLIENT_SECRET – App secret (never logged).
-
-    Scopes requested: email, public_profile (minimum required).
-    Graph API version: v18.0
+        FACEBOOK_CLIENT_ID
+        FACEBOOK_CLIENT_SECRET
+        FACEBOOK_REDIRECT_URI
     """
 
-    PROVIDER_NAME = "facebook"
+    name = "facebook"
 
-    _AUTH_ENDPOINT = "https://www.facebook.com/v18.0/dialog/oauth"
-    _TOKEN_ENDPOINT = "https://graph.facebook.com/v18.0/oauth/access_token"
-    _USERINFO_ENDPOINT = "https://graph.facebook.com/v18.0/me"
+    def build_config(self) -> OAuthConfig:
+        client_id = os.environ.get("FACEBOOK_CLIENT_ID")
+        client_secret = os.environ.get("FACEBOOK_CLIENT_SECRET")
+        redirect_uri = os.environ.get("FACEBOOK_REDIRECT_URI")
+
+        if not client_id or not client_secret or not redirect_uri:
+            raise EnvironmentError(
+                "Facebook OAuth2 requires FACEBOOK_CLIENT_ID, FACEBOOK_CLIENT_SECRET, "
+                "and FACEBOOK_REDIRECT_URI to be set as environment variables."
+            )
+
+        return OAuthConfig(
+            client_id=client_id,
+            client_secret=client_secret,
+            redirect_uri=redirect_uri,
+            authorization_url="https://www.facebook.com/v19.0/dialog/oauth",
+            token_url="https://graph.facebook.com/v19.0/oauth/access_token",
+            # Facebook Graph API userinfo endpoint; fields are explicit to
+            # request only the minimum data required (GDPR / spec AC #6).
+            userinfo_url="https://graph.facebook.com/me?fields=id,name,email",
+            scopes=["email", "public_profile"],
+        )
+
+    def parse_profile(self, raw: dict[str, Any]) -> UserProfile:
+        return UserProfile(
+            provider=self.name,
+            provider_user_id=str(raw.get("id", "")),
+            email=raw.get("email"),
+            name=raw.get("name"),
+            raw=raw,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Provider registry
+# ---------------------------------------------------------------------------
+
+# Built-in providers registered by default.
+_BUILT_IN_PROVIDERS: list[type[OAuthProvider]] = [
+    GoogleOAuthProvider,
+    FacebookOAuthProvider,
+]
+
+
+class OAuthProviderRegistry:
+    """Maintains a mapping of provider name → provider instance.
+
+    Callers can register additional providers at runtime to extend support
+    beyond Google and Facebook without modifying this module.
+    """
 
     def __init__(self) -> None:
-        self._client_id = os.environ["FACEBOOK_CLIENT_ID"]
-        self.__client_secret = os.environ["FACEBOOK_CLIENT_SECRET"]
+        self._providers: dict[str, OAuthProvider] = {}
+        for cls in _BUILT_IN_PROVIDERS:
+            self.register(cls())
+
+    def register(self, provider: OAuthProvider) -> None:
+        """Register a provider instance under its ``name`` slug."""
+        self._providers[provider.name] = provider
+
+    def get(self, name: str) -> OAuthProvider:
+        """Return the provider for *name*, raising ``KeyError`` if unknown."""
+        try:
+            return self._providers[name]
+        except KeyError:
+            raise KeyError(
+                f"Unknown OAuth2 provider '{name}'. "
+                f"Registered providers: {list(self._providers)}"
+            )
+
+    @property
+    def available(self) -> list[str]:
+        """Return a list of registered provider names."""
+        return list(self._providers)
+
+
+# ---------------------------------------------------------------------------
+# Core OAuth2 client
+# ---------------------------------------------------------------------------
+
+
+class OAuth2Client:
+    """Generic OAuth2 authorization-code-flow client.
+
+    Usage example::
+
+        client = OAuth2Client()
+
+        # 1. Redirect the user to the provider's authorization page.
+        auth_url, state = client.get_authorization_url("google")
+        # Store `state` in the session for CSRF validation.
+
+        # 2. After the provider redirects back with ?code=...&state=...
+        profile = client.fetch_user_profile("google", code=code, state=state,
+                                             expected_state=session_state)
+
+    The client is stateless; callers are responsible for persisting the
+    ``state`` token between the initiation and callback steps.
+    """
+
+    def __init__(self, registry: OAuthProviderRegistry | None = None) -> None:
+        self._registry = registry or OAuthProviderRegistry()
 
     # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
 
-    def authorization_url(self, redirect_uri: str, state: Optional[str] = None) -> str:
-        params: Dict[str, str] = {
-            "client_id": self._client_id,
-            "redirect_uri": redirect_uri,
-            "scope": "email,public_profile",
+    def get_authorization_url(self, provider_name: str) -> tuple[str, str]:
+        """Build the provider's authorization URL and a CSRF state token.
+
+        Args:
+            provider_name: Registered provider slug, e.g. ``"google"``.
+
+        Returns:
+            A ``(authorization_url, state)`` tuple.  The caller **must**
+            store ``state`` (e.g. in the session) and verify it on callback
+            to prevent CSRF attacks.
+        """
+        provider = self._registry.get(provider_name)
+        config = provider.build_config()
+
+        # Cryptographically random state token for CSRF protection (OWASP).
+        state = secrets.token_urlsafe(32)
+
+        params = {
+            "client_id": config.client_id,
+            "redirect_uri": config.redirect_uri,
             "response_type": "code",
+            "scope": " ".join(config.scopes),
+            "state": state,
         }
-        if state:
-            params["state"] = state
-        url = f"{self._AUTH_ENDPOINT}?{urlencode(params)}"
-        logger.debug("Facebook: generated authorization URL (client_id=%s)", self._client_id)
-        return url
 
-    def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
-        payload = {
-            "code": code,
-            "client_id": self._client_id,
-            "client_secret": self.__client_secret,  # never logged
-            "redirect_uri": redirect_uri,
-        }
-        logger.debug("Facebook: exchanging authorisation code for tokens")
-        token_data = self._post_json(self._TOKEN_ENDPOINT, payload)
-        logger.debug("Facebook: token exchange successful")
-        return token_data
+        authorization_url = f"{config.authorization_url}?{urlencode(params)}"
+        return authorization_url, state
 
-    def get_user_profile(self, access_token: str) -> OAuthUserProfile:
-        # access_token is sensitive – never log its value.
-        logger.debug("Facebook: fetching user profile")
-        data = self._get_json(
-            self._USERINFO_ENDPOINT,
-            params={
-                "fields": "id,name,email",
-                "access_token": access_token,  # passed as query param, not logged
-            },
-        )
-        profile = OAuthUserProfile(
-            uid=str(data["id"]),
-            email=data.get("email", ""),
-            name=data.get("name", ""),
-            provider=self.PROVIDER_NAME,
-        )
-        logger.debug(
-            "Facebook: profile fetched (uid=%s, email_domain=%s)",
-            profile.uid,
-            profile.email.split("@")[-1] if "@" in profile.email else "unknown",
-        )
-        return profile
-
-
-# ---------------------------------------------------------------------------
-# Factory
-# ---------------------------------------------------------------------------
-
-# Registry maps provider name → provider class.
-# To add a new provider, register it here without touching existing code.
-_PROVIDER_REGISTRY: Dict[str, type] = {
-    GoogleOAuthProvider.PROVIDER_NAME: GoogleOAuthProvider,
-    FacebookOAuthProvider.PROVIDER_NAME: FacebookOAuthProvider,
-}
-
-
-class OAuthClientFactory:
-    """
-    Factory that returns a configured OAuthProvider instance by name.
-
-    Usage::
-
-        provider = OAuthClientFactory.get_provider("google")
-        url = provider.authorization_url(redirect_uri=..., state=...)
-
-    Extending with a new provider:
-        1. Subclass OAuthProvider and implement the three abstract methods.
-        2. Call OAuthClientFactory.register("myprovider", MyProvider).
-    """
-
-    @staticmethod
-    def get_provider(provider_name: str) -> OAuthProvider:
-        """
-        Return an OAuthProvider instance for *provider_name*.
+    def fetch_user_profile(
+        self,
+        provider_name: str,
+        *,
+        code: str,
+        state: str,
+        expected_state: str,
+    ) -> UserProfile:
+        """Complete the OAuth2 flow and return the authenticated user's profile.
 
         Args:
-            provider_name: Case-insensitive provider identifier
-                           (e.g. ``"google"``, ``"facebook"``).
+            provider_name:  Registered provider slug.
+            code:           Authorization code received from the provider callback.
+            state:          State value received from the provider callback.
+            expected_state: State value stored in the session at flow initiation.
+
+        Returns:
+            A normalised ``UserProfile``.
 
         Raises:
-            ValueError: If the provider is not registered.
-            KeyError:   If required environment variables are missing.
+            ValueError: If the ``state`` parameter does not match
+                        ``expected_state`` (CSRF guard).
+            requests.HTTPError: If any HTTP request to the provider fails.
         """
-        key = provider_name.lower()
-        provider_cls = _PROVIDER_REGISTRY.get(key)
-        if provider_cls is None:
-            supported = ", ".join(sorted(_PROVIDER_REGISTRY))
+        # CSRF guard – compare in constant time to avoid timing attacks.
+        if not secrets.compare_digest(state, expected_state):
             raise ValueError(
-                f"Unknown OAuth provider '{provider_name}'. "
-                f"Supported providers: {supported}"
+                "OAuth2 state mismatch: possible CSRF attack detected."
             )
-        return provider_cls()
 
-    @staticmethod
-    def register(provider_name: str, provider_cls: type) -> None:
-        """
-        Register a new OAuth provider class under *provider_name*.
+        provider = self._registry.get(provider_name)
+        config = provider.build_config()
+
+        access_token = self._exchange_code_for_token(code, config)
+        raw_profile = self._fetch_userinfo(access_token, config)
+        return provider.parse_profile(raw_profile)
+
+    def register_provider(self, provider: OAuthProvider) -> None:
+        """Register a custom provider at runtime for extensibility.
 
         Args:
-            provider_name: Unique string key (e.g. ``"github"``).
-            provider_cls:  A class that subclasses OAuthProvider.
-
-        Raises:
-            TypeError: If *provider_cls* is not a subclass of OAuthProvider.
+            provider: An instance of a class that subclasses ``OAuthProvider``.
         """
-        if not (isinstance(provider_cls, type) and issubclass(provider_cls, OAuthProvider)):
-            raise TypeError(f"{provider_cls!r} must be a subclass of OAuthProvider")
-        _PROVIDER_REGISTRY[provider_name.lower()] = provider_cls
-        logger.info("OAuthClientFactory: registered provider '%s'", provider_name.lower())
+        self._registry.register(provider)
 
-    @staticmethod
-    def supported_providers() -> list:
-        """Return a sorted list of currently registered provider names."""
-        return sorted(_PROVIDER_REGISTRY)
+    @property
+    def available_providers(self) -> list[str]:
+        """Return the names of all currently registered providers."""
+        return self._registry.available
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    def _exchange_code_for_token(self, code: str, config: OAuthConfig) -> str:
+        """Exchange an authorization code for an access token.
+
+        Credentials are sent in the POST body (not as query params) to avoid
+        accidental logging of secrets in server access logs.
+        """
+        payload = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": config.redirect_uri,
+            "client_id": config.client_id,
+            "client_secret": config.client_secret,
+        }
+
+        response = requests.post(
+            config.token_url,
+            data=payload,
+            timeout=10,
+        )
+        # Raise for 4xx/5xx without leaking the response body (may contain tokens).
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            raise requests.HTTPError(
+                f"Token exchange failed for provider (HTTP {response.status_code})."
+            ) from exc
+
+        token_data: dict[str, Any] = response.json()
+        access_token: str | None = token_data.get("access_token")
+        if not access_token:
+            raise ValueError("Provider token response did not include an access_token.")
+        return access_token
+
+    def _fetch_userinfo(self, access_token: str, config: OAuthConfig) -> dict[str, Any]:
+        """Retrieve the user's profile from the provider's userinfo endpoint."""
+        response = requests.get(
+            config.userinfo_url,
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=10,
+        )
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            raise requests.HTTPError(
+                f"Userinfo request failed (HTTP {response.status_code})."
+            ) from exc
+
+        return response.json()  # type: ignore[no-any-return]

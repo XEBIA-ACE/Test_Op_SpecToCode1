@@ -1,17 +1,24 @@
-"""auth sub-package: OAuth2 client handler and related utilities."""
+"""Authentication package.
+
+Exports the primary OAuth2 client surface.
+"""
 
 from src.auth.oauth_client import (
-    OAuthClientFactory,
-    OAuthProvider,
-    OAuthUserProfile,
     FacebookOAuthProvider,
     GoogleOAuthProvider,
+    OAuth2Client,
+    OAuthConfig,
+    OAuthProvider,
+    OAuthProviderRegistry,
+    UserProfile,
 )
 
 __all__ = [
-    "OAuthClientFactory",
+    "OAuth2Client",
+    "OAuthConfig",
     "OAuthProvider",
-    "OAuthUserProfile",
-    "FacebookOAuthProvider",
+    "OAuthProviderRegistry",
+    "UserProfile",
     "GoogleOAuthProvider",
+    "FacebookOAuthProvider",
 ]
