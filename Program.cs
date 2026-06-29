@@ -2,6 +2,8 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
 using Serilog;
 using System.Text;
+using ApiGateway.Configuration;
+using ApiGateway.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -38,6 +40,11 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     });
 
 builder.Services.AddAuthorization();
+
+// Registration rate-limiting (hot-reloadable)
+builder.Services.Configure<RateLimitSettings>(builder.Configuration.GetSection(RateLimitSettings.SectionName));
+builder.Services.AddSingleton<IEmailCanonicalizer, EmailCanonicalizer>();
+builder.Services.AddSingleton<IRegistrationRateLimiter, RegistrationRateLimiter>();
 
 var app = builder.Build();
 
