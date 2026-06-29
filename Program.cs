@@ -2,6 +2,8 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
 using Serilog;
 using System.Text;
+using ApiGateway.Configuration;
+using ApiGateway.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -14,6 +16,12 @@ Log.Logger = new LoggerConfiguration()
     .CreateLogger();
 
 builder.Host.UseSerilog();
+
+// Registration rate-limiting configuration (reloads on change)
+builder.Services.Configure<RateLimitSettings>(
+    builder.Configuration.GetSection(RateLimitSettings.SectionName));
+builder.Services.AddSingleton<IEmailCanonicalizer, EmailCanonicalizer>();
+builder.Services.AddSingleton<IRegistrationRateLimiter, RegistrationRateLimiter>();
 
 // Add services to the container.
 builder.Services.AddControllers();
